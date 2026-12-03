@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-desearch",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "AI search, web search, X, TikTok, Facebook, Instagram, YouTube, Reddit and Threads data, page extraction, people search, company search and monitors for AI agents.",
   "license": "MIT",
   "homepage": "https://github.com/Desearch-ai/n8n-nodes-desearch",

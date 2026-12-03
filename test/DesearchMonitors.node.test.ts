@@ -902,6 +902,190 @@ describe('Monitor > Update', () => {
 	});
 });
 
+// desearch-public-api #779: a monthly spend limit per monitor.
+describe('Monitor > Monthly limit', () => {
+	const LIMITED = {
+		...MONITOR,
+		monthly_limit_usd: 12.5,
+		spent_this_month_usd: 0.0213,
+		items_this_month: 12,
+	};
+	const REACHED =
+		"This run could take this month's spend past the monitor's monthly_limit_usd, so it did not start and nothing was charged. Raise the limit, or it runs again on the 1st (UTC).";
+	const BELOW_RUN =
+		'monthly_limit_usd is below what one run of this monitor can cost, so it would never run. Set at least max_run_cost_usd (see POST /desearch/monitors/estimate).';
+
+	it('Create sends Monthly Limit (USD) as monthly_limit_usd and outputs the month spend', async () => {
+		const { context, httpRequestWithAuthentication } = createExecuteContext(
+			{
+				operation: 'create',
+				query: 'OpenAI launches',
+				createOptions: { monthlyLimitUsd: 12.5 },
+			},
+			{ http: () => response(LIMITED, 201) },
+		);
+
+		const [output] = await execute(context);
+
+		expect(sentBody(httpRequestWithAuthentication, 'POST')).toEqual({
+			query: 'OpenAI launches',
+			sources: ['web', 'x'],
+			interval: '1d',
+			monthly_limit_usd: 12.5,
+		});
+		expect(output[0].json).toMatchObject({
+			monthly_limit_usd: 12.5,
+			spent_this_month_usd: 0.0213,
+			items_this_month: 12,
+		});
+	});
+
+	it.each([0.5, 0, 10000.01, 5.255, 'five'])(
+		'Create refuses a Monthly Limit of %s without calling the API',
+		async (monthlyLimitUsd) => {
+			const { context, httpRequestWithAuthentication } = createExecuteContext({
+				operation: 'create',
+				query: 'OpenAI launches',
+				createOptions: { monthlyLimitUsd },
+			});
+
+			await expect(execute(context)).rejects.toThrow('Invalid Monthly Limit (USD)');
+			expect(httpRequestWithAuthentication).not.toHaveBeenCalled();
+		},
+	);
+
+	it('Update sets a new limit without reading the monitor first, at both ends of the range', async () => {
+		const { context, httpRequestWithAuthentication, requests } = createExecuteContext(
+			[
+				{ operation: 'update', monitorId: MONITOR_ID, updateFields: { monthlyLimitUsd: 1 } },
+				{ operation: 'update', monitorId: MONITOR_ID, updateFields: { monthlyLimitUsd: 10000 } },
+			],
+			{ http: () => response(LIMITED) },
+		);
+
+		await execute(context);
+
+		expect(requests()).toEqual([`PATCH ${MONITOR_PATH}`, `PATCH ${MONITOR_PATH}`]);
+		expect(httpRequestWithAuthentication.mock.calls.map(([, options]) => options.body)).toEqual([
+			{ monthly_limit_usd: 1 },
+			{ monthly_limit_usd: 10000 },
+		]);
+	});
+
+	it('Update removes the limit with Remove Monthly Limit (monthly_limit_usd: null)', async () => {
+		const { context, httpRequestWithAuthentication, requests } = createExecuteContext(
+			{ operation: 'update', monitorId: MONITOR_ID, updateFields: { removeMonthlyLimit: true } },
+			{ http: () => response({ ...LIMITED, monthly_limit_usd: null }) },
+		);
+
+		const [output] = await execute(context);
+
+		expect(requests()).toEqual([`PATCH ${MONITOR_PATH}`]);
+		expect(sentBody(httpRequestWithAuthentication, 'PATCH')).toEqual({ monthly_limit_usd: null });
+		expect(output[0].json.monthly_limit_usd).toBeNull();
+	});
+
+	it('Update keeps the limit when neither field is set, and Remove Monthly Limit off changes nothing', async () => {
+		const { context, httpRequestWithAuthentication } = createExecuteContext(
+			[
+				{ operation: 'update', monitorId: MONITOR_ID, updateFields: { name: 'Renamed' } },
+				{ operation: 'update', monitorId: MONITOR_ID, updateFields: { removeMonthlyLimit: false } },
+			],
+			{ http: () => response(LIMITED), continueOnFail: true },
+		);
+
+		const [output] = await execute(context);
+
+		expect(sentBody(httpRequestWithAuthentication, 'PATCH')).toEqual({ name: 'Renamed' });
+		expect(httpRequestWithAuthentication).toHaveBeenCalledTimes(1);
+		expect(String(output[1].json.error)).toContain('Nothing to update');
+	});
+
+	it('Update refuses Monthly Limit (USD) together with Remove Monthly Limit without calling the API', async () => {
+		const { context, httpRequestWithAuthentication } = createExecuteContext({
+			operation: 'update',
+			monitorId: MONITOR_ID,
+			updateFields: { monthlyLimitUsd: 5, removeMonthlyLimit: true },
+		});
+
+		await expect(execute(context)).rejects.toThrow(
+			'Set either Monthly Limit (USD) or Remove Monthly Limit',
+		);
+		expect(httpRequestWithAuthentication).not.toHaveBeenCalled();
+	});
+
+	it("reports the API's monthly_limit_below_run (422) and monthly_limit_reached (409) reasons", async () => {
+		const { context } = createExecuteContext(
+			[
+				{
+					operation: 'create',
+					query: 'OpenAI launches',
+					createOptions: { monthlyLimitUsd: 1 },
+				},
+				{ operation: 'trigger', monitorId: MONITOR_ID },
+			],
+			{
+				http: api({
+					'POST /desearch/monitors': () =>
+						response({ detail: BELOW_RUN, error_code: 'monthly_limit_below_run' }, 422),
+					[`POST ${MONITOR_PATH}/trigger`]: () =>
+						response({ detail: REACHED, error_code: 'monthly_limit_reached' }, 409),
+				}),
+				continueOnFail: true,
+			},
+		);
+
+		const [output] = await execute(context);
+
+		expect(output).toHaveLength(2);
+		expect(JSON.stringify(output[0].json)).toContain('monthly_limit_usd is below what one run');
+		expect(JSON.stringify(output[1].json)).toContain("past the monitor's monthly_limit_usd");
+	});
+
+	it('Run > Get says a run refused at the monthly limit was not charged', async () => {
+		const { context } = createExecuteContext(
+			{
+				resource: 'run',
+				operation: 'get',
+				monitorId: MONITOR_ID,
+				runId: RUN_ID,
+				waitForCompletion: true,
+			},
+			{
+				http: () =>
+					response({ run_id: RUN_ID, status: 'failed', fail_reason: 'monthly_limit_reached' }),
+			},
+		);
+
+		const error = await execute(context).catch((e: unknown) => e);
+		const description = String((error as { description?: string }).description);
+
+		expect((error as Error).message).toBe('The monitor run failed');
+		expect(description).toContain('monthly_limit_reached');
+		expect(description).toContain('nothing was charged');
+		expect(description).toContain('1st (UTC)');
+		expect(description).not.toContain('billed only for what it used');
+	});
+
+	it('offers Monthly Limit (USD) on Create and Update, and Remove Monthly Limit on Update', () => {
+		const collection = (name: string) =>
+			monitorsNode.description.properties.find((property) => property.name === name);
+		const option = (collectionName: string, name: string) =>
+			(collection(collectionName)?.options as Array<{ name: string; typeOptions?: IDataObject }>).find(
+				(field) => field.name === name,
+			);
+
+		for (const collectionName of ['createOptions', 'updateFields']) {
+			const field = option(collectionName, 'monthlyLimitUsd');
+			expect(field, collectionName).toBeDefined();
+			expect(field?.typeOptions).toEqual({ minValue: 1, maxValue: 10000, numberPrecision: 2 });
+		}
+		expect(option('updateFields', 'removeMonthlyLimit')).toMatchObject({ type: 'boolean', default: false });
+		expect(option('createOptions', 'removeMonthlyLimit')).toBeUndefined();
+		expect(option('estimateOptions', 'monthlyLimitUsd')).toBeUndefined();
+	});
+});
+
 describe('Run', () => {
 	it('Get Many lists the runs of a monitor across pages', async () => {
 		const pages: Record<string, IDataObject> = {

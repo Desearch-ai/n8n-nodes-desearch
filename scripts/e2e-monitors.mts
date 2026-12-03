@@ -10,10 +10,13 @@
 // (or an X username over 15 characters) is a 422. A third monitor uses Instagram, Facebook, Meta
 // ads and Threads accounts: it checks the estimate's breakdown, the cleaned names, that a fresh
 // webhook has no last_delivery, that Instagram or Facebook without accounts is a 422 on Create and
-// on Update, and that items can be filtered by the new sources. On an API without the TikTok source
-// and watched accounts, or without Instagram, Facebook and Meta ads, that part prints SKIP. One line
-// per call: `PASS name`, `FAIL name: error` or `SKIP name: reason`. The script exits with 1 when any
-// call fails, and always deletes the monitors it created.
+// on Update, and that items can be filtered by the new sources. A fourth monitor has a Monthly Limit
+// (USD): it checks the limit and this month's spend on Create, that Update sets a new limit, keeps
+// it when another field changes, and removes it with Remove Monthly Limit. On an API without the
+// TikTok source and watched accounts, without Instagram, Facebook and Meta ads, or without the
+// monthly limit, that part prints SKIP. One line per call: `PASS name`, `FAIL name: error` or
+// `SKIP name: reason`. The script exits with 1 when any call fails, and always deletes the monitors
+// it created.
 //
 // Free: every Monitors route is free, and the monitor never runs (run_now off, paused, and Trigger
 // Run is not called). The test webhook goes to https://example.com, which does not answer it with
@@ -803,10 +806,91 @@ async function socialSources(): Promise<void> {
 	}
 }
 
+/** The monthly spend limit (desearch-public-api #779). The monitor never runs, so it spends nothing. */
+async function monthlyLimit(): Promise<void> {
+	const create = {
+		operation: 'create',
+		query: 'Bittensor subnet launches and updates',
+		sources: ['x'],
+		interval: '7d',
+		createOptions: {
+			name: `n8n e2e monthly limit ${new Date().toISOString()}`,
+			runNow: false,
+			monthlyLimitUsd: 5,
+		},
+	};
+	let item: IDataObject;
+	try {
+		item = (await execute(create)).map((output) => output.json)[0] ?? {};
+	} catch (error) {
+		// An API without the limit refuses the unknown field.
+		if (isHttpError(error, '422', 'monthly_limit_usd')) {
+			totals.skip++;
+			line(`SKIP Monthly limit: this API does not take monthly_limit_usd (${describeError(error)})`);
+			return;
+		}
+		totals.fail++;
+		line(`FAIL monitor.create (Monthly Limit 5): ${describeError(error)}`);
+		return;
+	}
+	const monitorId = typeof item.monitor_id === 'string' ? item.monitor_id : undefined;
+	const problem =
+		monitorId === undefined
+			? 'no monitor_id'
+			: item.monthly_limit_usd !== 5
+				? `monthly_limit_usd is ${JSON.stringify(item.monthly_limit_usd)}`
+				: typeof item.spent_this_month_usd !== 'number' || typeof item.items_this_month !== 'number'
+					? `spent_this_month_usd ${JSON.stringify(item.spent_this_month_usd)}, items_this_month ${JSON.stringify(item.items_this_month)}`
+					: undefined;
+	if (problem) {
+		totals.fail++;
+		line(`FAIL monitor.create (Monthly Limit 5): ${problem}`);
+	} else {
+		totals.pass++;
+		line(
+			`PASS monitor.create (Monthly Limit 5) (spent_this_month_usd ${String(item.spent_this_month_usd)}, items_this_month ${String(item.items_this_month)})`,
+		);
+	}
+	if (monitorId === undefined) return;
+	const monitor = (parameters: INodeParameters) => ({ monitorId, ...parameters });
+	const limitIs = (expected: number | null) =>
+		one((output) =>
+			output.monthly_limit_usd === expected
+				? undefined
+				: `monthly_limit_usd is ${JSON.stringify(output.monthly_limit_usd)}, not ${String(expected)}`,
+		);
+
+	try {
+		await call(
+			'monitor.update (Monthly Limit 12.5)',
+			monitor({ operation: 'update', updateFields: { monthlyLimitUsd: 12.5 } }),
+			limitIs(12.5),
+		);
+		await call(
+			'monitor.update (a rename keeps the limit)',
+			monitor({ operation: 'update', updateFields: { name: 'n8n e2e monthly limit, renamed' } }),
+			limitIs(12.5),
+		);
+		await call(
+			'monitor.update (Remove Monthly Limit sends null)',
+			monitor({ operation: 'update', updateFields: { removeMonthlyLimit: true } }),
+			limitIs(null),
+		);
+		await call('monitor.get (no limit after the removal)', monitor({ operation: 'get' }), limitIs(null));
+	} finally {
+		await call(
+			'monitor.delete (monthly limit)',
+			monitor({ operation: 'delete' }),
+			one((output) => (output.deleted === true ? undefined : 'not deleted')),
+		);
+	}
+}
+
 line(`Base URL: ${baseUrl}`);
 await run();
 await accounts();
 await socialSources();
+await monthlyLimit();
 line(`${totals.requests} requests (Monitors routes are free)`);
 line(`${totals.pass} passed, ${totals.fail} failed, ${totals.skip} skipped`);
 process.exit(totals.fail > 0 ? 1 : 0);
