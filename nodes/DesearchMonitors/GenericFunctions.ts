@@ -39,6 +39,32 @@ export const MONITOR_EVENTS = [
 /** Most criteria a monitor takes. */
 export const MONITOR_CRITERIA_MAX = 5;
 
+/** `monthly_limit_usd` range in USD, in whole cents (desearch-public-api #779). */
+export const MONITOR_MONTHLY_LIMIT_MIN = 1;
+export const MONITOR_MONTHLY_LIMIT_MAX = 10_000;
+
+/**
+ * Monthly Limit (USD) as the API takes it: 1 to 10,000 with at most 2 decimals. Checked here
+ * so an expression that yields something else fails before the request; the value is sent as
+ * given, never rounded.
+ */
+function monthlyLimit(node: INode, itemIndex: number, value: unknown): number {
+	const limit = typeof value === 'number' ? value : Number(String(value).trim());
+	const cents = limit * 100;
+	if (
+		!Number.isFinite(limit) ||
+		limit < MONITOR_MONTHLY_LIMIT_MIN ||
+		limit > MONITOR_MONTHLY_LIMIT_MAX ||
+		Math.abs(Math.round(cents) - cents) > 1e-6
+	) {
+		throw new NodeOperationError(node, `Invalid Monthly Limit (USD): ${String(value)}`, {
+			itemIndex,
+			description: `Use ${MONITOR_MONTHLY_LIMIT_MIN} to ${MONITOR_MONTHLY_LIMIT_MAX.toLocaleString('en-US')} USD with at most 2 decimals.`,
+		});
+	}
+	return limit;
+}
+
 /**
  * Watched-account and watched-hashtag fields: node field -> [source, API option]. With
  * accounts or hashtags (up to 10 each per source), a source reads their newest posts instead
@@ -224,6 +250,10 @@ export function buildCreateMonitorBody(
 	if (metadata !== undefined) {
 		body.metadata = metadata;
 	}
+	// Sent only when set: without it the monitor has no limit.
+	if (isSet(createOptions.monthlyLimitUsd)) {
+		body.monthly_limit_usd = monthlyLimit(node, itemIndex, createOptions.monthlyLimitUsd);
+	}
 	if (typeof createOptions.runNow === 'boolean') {
 		body.run_now = createOptions.runNow;
 	}
@@ -332,6 +362,19 @@ export function buildUpdateMonitorBody(
 		body.metadata = metadataLabels(fields.metadata) ?? {};
 	}
 
+	// Monthly limit: a number sets it, Remove Monthly Limit sends null (removes it), neither keeps it.
+	if (fields.removeMonthlyLimit === true) {
+		if (isSet(fields.monthlyLimitUsd)) {
+			throw new NodeOperationError(node, 'Set either Monthly Limit (USD) or Remove Monthly Limit', {
+				itemIndex,
+				description: 'Remove Monthly Limit removes the limit; Monthly Limit (USD) sets a new one.',
+			});
+		}
+		body.monthly_limit_usd = null;
+	} else if (isSet(fields.monthlyLimitUsd)) {
+		body.monthly_limit_usd = monthlyLimit(node, itemIndex, fields.monthlyLimitUsd);
+	}
+
 	if (Object.keys(body).length === 0) {
 		throw new NodeOperationError(node, 'Nothing to update', {
 			itemIndex,
@@ -393,7 +436,10 @@ export async function waitForMonitorRun(
 				`The monitor run ${status === 'failed' ? 'failed' : 'was cancelled'}`,
 				{
 					itemIndex,
-					description: `Run ${runId}${run.fail_reason ? `: ${String(run.fail_reason)}` : ''}. A run is billed only for what it used.`,
+					description:
+						run.fail_reason === 'monthly_limit_reached'
+							? `Run ${runId}: monthly_limit_reached. It did not start because it could take this month's spend past the monitor's Monthly Limit (USD); nothing was charged, and the monitor waits for the 1st (UTC). Raise or remove the limit to run it sooner.`
+							: `Run ${runId}${run.fail_reason ? `: ${String(run.fail_reason)}` : ''}. A run is billed only for what it used.`,
 				},
 			);
 		}

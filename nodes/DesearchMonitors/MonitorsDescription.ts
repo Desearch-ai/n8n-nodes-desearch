@@ -227,6 +227,19 @@ const metadataField: INodeProperties = {
 	],
 };
 
+// desearch-public-api #779: a monthly spend limit per monitor.
+const MONTHLY_LIMIT_NOTE =
+	"A run that could take this month's spend past it does not start: it fails with monthly_limit_reached, nothing is charged, and the monitor pauses (paused_reason monthly_limit) until the 1st (UTC), when it starts again by itself. It must be at least the monitor's max_run_cost_usd, or the API refuses it (422 monthly_limit_below_run).";
+
+const monthlyLimitField: INodeProperties = {
+	displayName: 'Monthly Limit (USD)',
+	name: 'monthlyLimitUsd',
+	type: 'number',
+	typeOptions: { minValue: 1, maxValue: 10000, numberPrecision: 2 },
+	default: 10,
+	description: `The most the monitor may spend in a calendar month (UTC), $1 to $10,000. Without it, the monitor has no limit. ${MONTHLY_LIMIT_NOTE}`,
+};
+
 const minScoreField: INodeProperties = {
 	displayName: 'Min Score',
 	name: 'minScore',
@@ -506,6 +519,7 @@ const createFields: INodeProperties[] = [
 			metaAdsCountField,
 			metadataField,
 			minScoreField,
+			monthlyLimitField,
 			nameField,
 			redditSubredditsField,
 			{
@@ -605,6 +619,10 @@ const updateFields: INodeProperties[] = [
 			metaAdsCountField,
 			{ ...metadataField, description: "Replaces the monitor's labels. Empty removes them." },
 			minScoreField,
+			{
+				...monthlyLimitField,
+				description: `A new monthly spend limit, $1 to $10,000 a calendar month (UTC). Raising it starts a monitor paused at its limit again; lowering it under this month's spend pauses the monitor until the 1st. To remove the limit, use Remove Monthly Limit. ${MONTHLY_LIMIT_NOTE}`,
+			},
 			nameField,
 			{
 				displayName: 'Query',
@@ -615,6 +633,14 @@ const updateFields: INodeProperties[] = [
 				description: 'What to watch, in plain words (3 to 500 characters)',
 			},
 			stopWatching(redditSubredditsField),
+			{
+				displayName: 'Remove Monthly Limit',
+				name: 'removeMonthlyLimit',
+				type: 'boolean',
+				default: false,
+				description:
+					'Whether to remove the monthly spend limit, so the monitor has none. A monitor paused at its limit starts again at once. Do not combine with Monthly Limit (USD).',
+			},
 			{
 				displayName: 'Remove Webhook',
 				name: 'removeWebhook',
@@ -638,7 +664,7 @@ const updateFields: INodeProperties[] = [
 				options: statusOptions,
 				default: 'paused',
 				description:
-					'Paused stops scheduled runs (Trigger Run still works). Active resumes them, also after a pause for credits or a failing webhook.',
+					'Paused stops scheduled runs (Trigger Run still works). Active resumes them, also after a pause for credits or a failing webhook; a monitor paused at its monthly limit resumes only when its next run fits the limit.',
 			},
 			summaryField,
 			stopWatching(threadsAccountsField),
