@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- **Desearch Monitors**: a monthly spend limit (desearch-public-api #779). **Monthly Limit (USD)** on Create (Options) and Update (Update Fields) sends `monthly_limit_usd`, $1 to $10,000 with at most 2 decimals, only when it is set; a value outside that range or with more decimals fails before any request. Update's **Remove Monthly Limit** sends `monthly_limit_usd: null`, which removes the limit; setting both fails before any request, and setting neither keeps the limit. Neither needs the monitor to be read first.
+- A run that could take this month's spend (UTC) past the limit does not start: it fails with `monthly_limit_reached`, nothing is charged, and the monitor pauses (`paused_reason` `monthly_limit`) until the 1st, when it starts again by itself. The field hints and the README say so. Monitor output passes `monthly_limit_usd`, `spent_this_month_usd` and `items_this_month` through. Trigger Run reports the API's 409 `monthly_limit_reached` and Create and Update its 422 `monthly_limit_below_run` (a limit below one run's `max_run_cost_usd`) with the API's reason. **Run > Get** with Wait for Completion says a run refused at the limit was not charged.
+- Release only after #779 is live on `api.desearch.ai`: until then the API refuses `monthly_limit_usd` with a 422.
+
 ## 0.6.0
 
 - New **Desearch Monitors** node (`/desearch/monitors/*`), with the same Desearch API credential. A monitor reruns a search over the web, X, Reddit, YouTube, Threads, TikTok, Instagram, Facebook and the Meta Ad Library every 1 hour to 7 days and keeps only new items that pass relevance screening. Every route is free; each run is billed for its searches, screening and optional summary.
